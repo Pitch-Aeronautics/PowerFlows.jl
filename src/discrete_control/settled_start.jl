@@ -44,9 +44,13 @@ continuation's steepness ramp. It:
    its position), and a continuous banded shunt the same way;
 3. measures the plant gain of those devices, of their parallel units and of the continuous
    devices that hold a setpoint, on one sensitivity context (the continuation's freeze rule for an
-   unreliable or insensitive one), and brings the continuous devices onto their setpoints
-   (`_continuous_finish!`);
-4. snaps each latched device that moved to its grid in the direction it moved, with one solve;
+   unreliable or insensitive one); takes, by joint Newton steps on that context (the joint jump,
+   one solve a round), every latched tap and discrete shunt to the edge it latched on and every
+   continuous device to its setpoint together, the continuous point the continuation converges
+   to (without a context, a non-polar formulation or a singular Jacobian, the latched devices
+   stay where they stand and step 5 walks them); and brings the continuous devices onto their
+   setpoints exactly (`_continuous_finish!`);
+4. snaps each latched device the jump moved to its grid in the direction it moved, one solve;
 5. walks the latched devices to their first positions inside their bands (`_band_settle!`),
    again while that walk pushes a held device out (at most `CONTROL_BAND_SETTLE_SWEEPS` times),
    and finishes the continuous devices again;
@@ -55,10 +59,12 @@ continuation's steepness ramp. It:
 
 It does not run the continuation. `:needs_ramp` (with its reason) where the answer cannot be
 vouched for: areas enrolled, an unbanded tap or phase shifter off its setpoint, a continuous phase
-shifter or an unbanded shunt out of its band, a snap or band-settle solve that did not converge, a
-device left outside its band, a limit reached. On `:needs_ramp` and `:failed` the devices and
-`data` are left at the last converged state of the attempt (or the failed first solve's): the
-caller restores its own start before it runs the continuation.
+shifter or an unbanded shunt out of its band, a jump, finish, snap or band-settle solve that did
+not converge, a device left outside its band, a limit reached. On `:needs_ramp` and `:failed` the
+devices and `data` are left where the attempt stopped (a failed first solve leaves its own
+iterate): the caller restores its own start before it runs the continuation. Where coupled
+devices admit more than one set of positions inside every band, the answer can be another such
+set than the continuation's; it is still checked as above.
 
 `control_time_limit` (s) and `control_solve_limit` (inner solves) bound the call as they bound
 `_ac_power_flow_with_area_relax!`: once either is reached no further inner solve starts, and the
@@ -433,6 +439,206 @@ function _settled_verify(set::ControlledDeviceSet, data, ts::Int, dVdp, frozen)
     return nothing
 end
 
+# ── B2: the joint jump ──────────────────────────────────────────────────────────────────────────
+# The continuation converges, before its snap, to the continuous point at which every latched
+# device's regulated voltage sits on the edge it latched on and every continuous device that holds
+# a setpoint sits on it (to the sigmoid law's residue). Walking latched devices one level at a time
+# from where they stood (the band settle alone) reaches a set of positions inside every band, but
+# where devices are coupled not always the continuation's: a device that steps first takes the
+# correction its neighbours would have shared. The jump reaches that continuous point by Newton
+# steps on the devices' joint linearisation instead of by the ramp, and the snap then goes on from
+# there as the continuation's does.
+#
+# Each round: M[i, u] = dy_i/dp_u from the sensitivity context at the round's converged state
+# (one triangular solve per device), and the steps solve y + M·Δp = y* with the algebra of the
+# exact finish (`_finish_joint_step!`): devices regulating one bus share one unknown, split
+# equally in voltage, at their mean target; a step that leaves a device's range or passes its band
+# anchor (`_band_clamp`) holds it there and the rest are solved again. Parallel taps (one regulated
+# bus, one pair of terminals, one orientation) move as one unit by equal steps, as the
+# continuation moves them. One solve per round. After it, a held device the jump pushed out of its
+# band latches and joins the next round, and a latched device the clamp kept at its anchor with
+# its voltage back inside is released, as `_update_band_state!` releases it.
+
+# Rounds of the jump; Newton on these near-linear plants converges in two or three.
+const SETTLED_START_JUMP_ROUNDS = 4
+# A round with every free unit's regulated voltage this close to its target (p.u.) is the last.
+const SETTLED_START_JUMP_VTOL = 1e-7
+
+struct _JumpUnit
+    devs::Vector{AbstractControlledDevice}
+    idxs::Vector{Int}       # into the [taps; shunts; facts; phase shifters] gains
+    bus::Int
+end
+
+_jump_target(d::BandedDevice) = control_setpoint(d)
+_jump_target(d::ControlledSwitchedShunt) =
+    d.continuous ? _continuous_target(d) : control_setpoint(d)
+_jump_target(d::ControlledFACTS) = d.vset
+
+# The units of a round: latched taps (by parallel group, one orientation; a mixed group is left to
+# the band settle), latched discrete shunts, continuous shunts with a target, FACTS. Frozen
+# devices and devices without a gain take no part; phase shifters step by the band settle only.
+function _settled_jump_units(set::ControlledDeviceSet, dVdp, frozen)
+    units = _JumpUnit[]
+    n_taps, n_shunts = length(set.taps), length(set.shunts)
+    groups = Dict{NTuple{3, Int}, Vector{Int}}()
+    order = NTuple{3, Int}[]
+    for (i, d) in enumerate(set.taps)
+        (_band_latched(d) && !frozen[i] && !iszero(dVdp[i])) || continue
+        k = _parallel_key(d)
+        haskey(groups, k) || push!(order, k)
+        push!(get!(groups, k, Int[]), i)
+    end
+    for k in order
+        members = groups[k]
+        o = [set.taps[i].from_ix < set.taps[i].to_ix for i in members]
+        all(==(o[1]), o) || continue
+        s = [sign(dVdp[i]) for i in members]
+        all(==(s[1]), s) || continue
+        push!(units, _JumpUnit(AbstractControlledDevice[set.taps[i] for i in members],
+            members, controlled_bus_ix(set.taps[members[1]])))
+    end
+    for (j, d) in enumerate(set.shunts)
+        idx = n_taps + j
+        (frozen[idx] || iszero(dVdp[idx])) && continue
+        (_band_latched(d) || !isnothing(_continuous_target(d))) || continue
+        push!(units, _JumpUnit(AbstractControlledDevice[d], [idx], controlled_bus_ix(d)))
+    end
+    for (j, d) in enumerate(set.facts)
+        idx = n_taps + n_shunts + j
+        (frozen[idx] || iszero(dVdp[idx])) && continue
+        push!(units, _JumpUnit(AbstractControlledDevice[d], [idx], controlled_bus_ix(d)))
+    end
+    return units
+end
+
+_jump_limits(d::ControlledFACTS, data, ts::Int) = _finish_limits!(d, data, ts)
+_jump_limits(d, data, ts::Int) = parameter_limits(d)
+
+# One round's moves: applies them and returns `(devices, previous positions)`, empty when no unit
+# moved, or `nothing` when the reduced system is singular.
+function _settled_joint_step!(data, units::Vector{_JumpUnit}, ts::Int, ctx::_SensitivityContext)
+    k = length(units)
+    bus = [u.bus for u in units]
+    M = zeros(k, k)
+    for (u, U) in enumerate(units), d in U.devs
+        _dF_dp!(ctx.rhs, d, data, ts)
+        copyto!(ctx.sol, ctx.rhs)
+        solve!(ctx.lin_cache, ctx.sol)
+        for i in 1:k
+            data.bus_type[bus[i], ts] == PSY.ACBusTypes.PQ &&
+                (M[i, u] -= ctx.sol[2 * bus[i] - 1])
+        end
+    end
+    e = zeros(k)
+    dlo = fill(-Inf, k)
+    dhi = fill(Inf, k)
+    width = zeros(k)
+    for (u, U) in enumerate(units)
+        y = measured_value(U.devs[1], data, ts)
+        e[u] = y - sum(_jump_target, U.devs) / length(U.devs)
+        for d in U.devs
+            lo, hi = _jump_limits(d, data, ts)
+            dlo[u] = max(dlo[u], lo - d.current)
+            dhi[u] = min(dhi[u], hi - d.current)
+            width[u] = max(width[u], hi - lo)
+        end
+    end
+    free = [abs(M[u, u]) * width[u] >= CONTROL_GAIN_FLOOR for u in 1:k]
+    moves = Tuple{AbstractControlledDevice, Float64}[]
+    all(u -> !free[u] || abs(e[u]) <= SETTLED_START_JUMP_VTOL, 1:k) && return moves
+    held = fill(NaN, k)
+    Δ = zeros(k)
+    for _ in 0:k
+        fr = findall(free)
+        isempty(fr) && break
+        buses = unique(bus[fr])
+        nb = length(buses)
+        col = Dict(b => h for (h, b) in enumerate(buses))
+        members = [fr[bus[fr] .== b] for b in buses]
+        A = zeros(nb, nb)
+        r = zeros(nb)
+        for (g, b) in enumerate(buses)
+            ig = members[g][1]
+            r[g] = -sum(e[members[g]]) / length(members[g])
+            for u in 1:k
+                isnan(held[u]) || (r[g] -= M[ig, u] * held[u])
+            end
+            for u in fr
+                A[g, col[bus[u]]] += M[ig, u] / (length(members[col[bus[u]]]) * M[u, u])
+            end
+        end
+        F = LinearAlgebra.lu(A; check = false)
+        LinearAlgebra.issuccess(F) || return nothing
+        w = F \ r
+        clamped = false
+        for u in fr
+            h = col[bus[u]]
+            p = w[h] / (length(members[h]) * M[u, u])
+            q = clamp(p, dlo[u], dhi[u])
+            for d in units[u].devs
+                qq = _band_clamp(d, d.current + q, M[u, u]) - d.current
+                abs(qq) < abs(q) && (q = qq)
+            end
+            Δ[u] = q
+            if q != p
+                held[u] = q
+                free[u] = false
+                clamped = true
+            end
+        end
+        clamped || break
+    end
+    for (u, U) in enumerate(units)
+        isnan(held[u]) && !free[u] && continue        # no effect of its own: not this round
+        abs(Δ[u]) <= 1e-12 * width[u] && continue
+        for d in U.devs
+            push!(moves, (d, d.current))
+            apply_parameter!(d, data, d.current + Δ[u], ts)
+        end
+    end
+    return moves
+end
+
+# A latched device that snaps, held by the clamp at its anchor, with its voltage back inside its
+# band, is released (`_update_band_state!`'s rule).
+function _settled_release!(set::ControlledDeviceSet, data, ts::Int)
+    for devices in (set.taps, set.shunts, set.phase_shifters), d in devices
+        (_band_latched(d) && abs(d.current - d.anchor) < _param_tol(d)) || continue
+        lo, hi = band_edges(d)
+        lo <= measured_value(d, data, ts) <= hi && (d.side = 0)
+    end
+    return
+end
+
+# The jump's rounds. Returns `(ok, ctx)`: `ok = false` when a round's solve did not converge (the
+# round is rolled back); a singular reduced system or a context that cannot be refreshed ends the
+# jump where it stands, for the band settle to go on from there.
+function _settled_jump!(pf, data, set::ControlledDeviceSet, ts::Int, snap, ctx, dVdp, frozen,
+    want, probed; kwargs...)
+    for round in 1:SETTLED_START_JUMP_ROUNDS
+        isnothing(ctx) && break
+        round > 1 && (_refresh_sensitivity_context!(ctx, data, ts; kwargs...) || break)
+        units = _settled_jump_units(set, dVdp, frozen)
+        isempty(units) && break
+        _capture_state!(snap, data, ts)
+        moves = _settled_joint_step!(data, units, ts, ctx)
+        (isnothing(moves) || isempty(moves)) && break
+        if !_ctrl_solve!(pf, data, ts; kwargs...)
+            for (d, p0) in Iterators.reverse(moves)
+                apply_parameter!(d, data, p0, ts)
+            end
+            _restore_state!(data, ts, snap)
+            return false, ctx
+        end
+        _settled_release!(set, data, ts)
+        _settled_latch!(set, data, ts, frozen) &&
+            (ctx = _settled_probe!(set, data, ts, pf, snap, ctx, dVdp, frozen, want, probed;
+                kwargs...))
+    end
+    return true, ctx
+end
+
 function _settle_controls!(pf, data, set::ControlledDeviceSet, ts::Int; kwargs...)
     _check_remote_voltage_solver(pf, data)
     _reset_q_limit_flip_flops!(data, ts)
@@ -461,16 +667,21 @@ function _settle_controls!(pf, data, set::ControlledDeviceSet, ts::Int; kwargs..
     _fill_shared!(n_shared, n_taps + n_shunts, counts, set.facts)
     snap = _snapshot_state(data, ts)
 
-    # 2-3. Latch what the change pushed out, measure the gains it needs, and bring the continuous
-    # devices onto their setpoints, so the band settle reads the network as the continuation's
-    # snap reads it (continuous devices at their fixed point).
+    # 2-3. Latch what the change pushed out and measure the gains it needs. The joint jump takes
+    # the latched devices to their edges and the continuous ones to their setpoints together (the
+    # continuation's continuous fixed point); without a sensitivity context the band settle walks
+    # the latched devices from where they stand. Either way the continuous devices are finished
+    # before the snap, so the band settle reads the network as the continuation's snap reads it.
     _settled_latch!(set, data, ts, frozen)
     ctx = _settled_probe!(set, data, ts, pf, snap, nothing, dVdp, frozen, want, probed;
         kwargs...)
+    ok, ctx = _settled_jump!(pf, data, set, ts, snap, ctx, dVdp, frozen, want, probed;
+        kwargs...)
+    ok || return :needs_ramp, "a jump solve did not converge"
     _continuous_finish!(pf, data, set, ts, snap, frozen, dVdp, n_shared, n_taps, ctx;
         kwargs...) || return :needs_ramp, "the continuous finish did not converge"
 
-    # 4. The directional snap of the latched devices that moved.
+    # 4. The directional snap of the latched devices that moved (in the jump).
     _settled_snap!(pf, data, set, ts, snap, dVdp, frozen; kwargs...) ||
         return :needs_ramp, "the snap's solve did not converge"
 

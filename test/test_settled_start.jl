@@ -211,10 +211,9 @@ end
 # Solve `build()` with its controls, apply `whatif!`, and regulate from there both ways, each on
 # its own copy of the same start. Returns the continuation's data, the settled start's, its
 # outcome, and the continuation's convergence and inner solves.
-function _ss_pair(build, whatif!; pfkw = (;), settle_kw = (;))
+function _ss_pair(build, whatif!; pfkw = (;), settle_kw = (;), pftype = ACPolarPowerFlow)
     ds = map(1:2) do _
-        data = PowerFlowData(
-            ACPolarPowerFlow(; control_discrete_devices = true, pfkw...), build())
+        data = PowerFlowData(pftype(; control_discrete_devices = true, pfkw...), build())
         @test with_logger(() -> solve_power_flow!(data), NullLogger())
         whatif!(data)
         data
@@ -390,6 +389,84 @@ end
     end
 end
 
+# ── The joint jump: coupled devices end where the continuation ends ──────────────────────────
+
+# Coupled devices: the settled start either ends on the continuation's positions or sends the
+# what-if to it; never a settled answer with a band broken.
+function _ss_equal_or_ramp(build, whatif!)
+    dr, ds, out, ok, n_ramp = _ss_pair(build, whatif!)
+    @test ok
+    @test out.status in (:settled, :needs_ramp)
+    if out.status === :settled
+        _ss_same_answer(dr, ds)
+        _ss_in_bands(ds)
+    end
+    return out, n_ramp
+end
+
+@testset "settled start: coupled taps on tied feeders (the joint jump)" begin
+    for (build, whatif!) in (
+        (() -> _ss_feeders(6), d -> _ss_scale!(d, 11:16, 1.8)),
+        (() -> _ss_feeders(12), d -> _ss_scale!(d, 11:2:22, 2.0)),
+        (() -> _ss_feeders(12),
+            d -> (_ss_scale!(d, 11:2:22, 2.0); _ss_open!(d, 15, 16, 0.01, 0.2))),
+    )
+        out, _ = _ss_equal_or_ramp(build, whatif!)
+        @test out.status === :settled
+    end
+end
+
+# Ties 7× stronger. The continuation's walk and the jump can end on different sets of positions,
+# each inside every band (here 5 of the 12 taps differ, by up to 3.1e-3 p.u. of voltage). The
+# settled start accepts such an answer: whether a what-if may keep it, or must run the
+# continuation, is a ruling for the caller. Never a settled answer with a band broken.
+@testset "settled start: strongly coupled taps: the same positions, or every band held" begin
+    dr, ds, out, ok, n_ramp = _ss_pair(() -> _ss_feeders(12; tie_x = 0.2 / 7),
+        d -> _ss_scale!(d, 11:2:22, 2.0))
+    @test ok
+    @test out.status in (:settled, :needs_ramp)
+    if out.status === :settled
+        _ss_in_bands(ds)
+        pr = _ss_positions(PF.get_controlled_devices(dr)).taps
+        ps = _ss_positions(PF.get_controlled_devices(ds)).taps
+        @info "settled start, strongly coupled taps: $(count(pr .!= ps)) of $(length(pr)) \
+            positions differ from the continuation's; $(out.inner_solves) inner solves \
+            against $n_ramp"
+        @test out.inner_solves <= n_ramp / 3
+    end
+end
+
+@testset "settled start: coupled discrete shunts (the joint jump)" begin
+    for whatif! in (d -> _ss_scale!(d, 11:16, 1.4; q_only = true),
+        d -> _ss_scale!(d, [13], 1.8; q_only = true))
+        _ss_equal_or_ramp(() -> _ss_shunts(6), whatif!)
+    end
+end
+
+@testset "settled start: a phase shifter with levels out of its band" begin
+    # ~101 MW on the shifter at the base, inside [80, 120]; load ×1.6 at bus 3 takes it above.
+    dr, ds, out, ok, n_ramp = _ss_pair(() -> _ss_pst(80.0, 120.0), d -> _ss_scale!(d, [3], 1.6))
+    @test ok
+    @test out.status === :settled
+    d = only(PF.get_controlled_devices(ds).phase_shifters)
+    @test d.current != d.initial && d.current in d.levels
+    @test d.v_lo - 1e-6 <= PF.measured_value(d, ds, 1) <= d.v_hi + 1e-6
+    _ss_same_answer(dr, ds)
+    @test out.inner_solves <= n_ramp / 3
+end
+
+@testset "settled start: without a sensitivity context the band settle walks (rectangular)" begin
+    # No polar context, so no jump: the latched tap is walked from where it stands.
+    for (band, f) in (((0.95, 1.0), 2.2), ((0.955, 0.975), 0.2))
+        dr, ds, out, ok, _ = _ss_pair(() -> _ss_tap_system(band...),
+            d -> _ss_scale!(d, [2], f);
+            pftype = ACRectangularPowerFlow{NewtonRaphsonACPowerFlow})
+        @test ok
+        @test out.status === :settled
+        _ss_same_answer(dr, ds)
+    end
+end
+
 # ── Where the settled start gives no answer ───────────────────────────────────────────────────
 
 @testset "settled start: the cases it sends to the continuation" begin
@@ -459,5 +536,5 @@ end
     _, ds, out, ok, n_ramp = _ss_pair(() -> _ss_feeders(12), d -> _ss_scale!(d, 11:2:22, 2.0))
     @test ok
     @info "settled start, 12 feeders: settled $(out.inner_solves), ramp $n_ramp"
-    @test out.inner_solves <= n_ramp / 2
+    @test out.inner_solves <= n_ramp / 3
 end
