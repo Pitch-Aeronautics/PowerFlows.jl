@@ -50,25 +50,48 @@ continuation's steepness ramp. It:
    to (without a context, a non-polar formulation or a singular Jacobian, the latched devices
    stay where they stand and step 5 walks them); and brings the continuous devices onto their
    setpoints exactly (`_continuous_finish!`);
-4. snaps each latched device the jump moved to its grid in the direction it moved, one solve;
+4. snaps each latched device the jump moved to its grid in the direction it moved, and puts one
+   it moved by less than its settle tolerance back exactly on its anchor, one solve;
 5. walks the latched devices to their first positions inside their bands (`_band_settle!`),
    again while that walk pushes a held device out (at most `CONTROL_BAND_SETTLE_SWEEPS` times),
    and finishes the continuous devices again;
-6. verifies: every banded device that snaps to a grid inside its band, railed with no level
-   toward it, or frozen; every device that holds a point on it or at a limit.
+6. verifies: every device with a grid on a level (or where it was enrolled); every banded device
+   that snaps to a grid inside its band, railed with no level toward it, or frozen; every device
+   that holds a point on it, or at the limit its error pushes it into.
 
 It does not run the continuation. `:needs_ramp` (with its reason) where the answer cannot be
 vouched for: areas enrolled, an unbanded tap or phase shifter off its setpoint, a continuous phase
-shifter or an unbanded shunt out of its band, a jump, finish, snap or band-settle solve that did
-not converge, a device left outside its band, a limit reached. On `:needs_ramp` and `:failed` the
-devices and `data` are left where the attempt stopped (a failed first solve leaves its own
-iterate): the caller restores its own start before it runs the continuation. Where coupled
+shifter or an unbanded shunt out of its band, a finish, snap or band-settle solve that did not
+converge, a device left outside its band or off its grid, a limit reached. (A jump round whose
+solve does not converge is rolled back, and the band settle walks from the last converged round.)
+Where coupled
 devices admit more than one set of positions inside every band, the answer can be another such
 set than the continuation's; it is still checked as above.
 
+On `:needs_ramp` and `:failed` the devices and `data` are left where the attempt stopped (a
+failed first solve leaves its own iterate), and nothing is undone. Before it runs the
+continuation the caller restores, from its own copy of the start:
+
+- every device's position (`apply_parameter!`, which also restores the network's admittances
+  and shunt withdrawals), and a discrete shunt's `block_n` with it;
+- the network state at `ts` (`_capture_state!`/`_restore_state!` hold it: voltages, angles, bus
+  types, injections, DC and LCC state, the remote-voltage status), which a Q-limit switch in any
+  solve here may have changed; where that restore changes the remote-voltage status it then
+  drops the persisted factorization's pivots (`_rv_drop_pivots!`), so the ramp's first solve
+  repivots;
+- each FACTS device's `b_lim` (refreshed at the voltage of a finish round) and `saturated` (set
+  only on `:settled`).
+
+The latch scratch (`side`, `anchor`, `aligned`, `offset`, a phase shifter's `group`) needs no
+restoring: the continuation resets it on entry. This call neither loads nor saves the
+per-time-step device store: after a `:settled` return `get_controlled_device_results` still shows
+the positions stored before the call, until the caller saves the new ones
+(`save_device_state!`). For `ts != 1` the caller first loads that step's state into the devices
+(`load_device_state!`, then that step's settled positions), as the continuation's caller does.
+
 `control_time_limit` (s) and `control_solve_limit` (inner solves) bound the call as they bound
 `_ac_power_flow_with_area_relax!`: once either is reached no further inner solve starts, and the
-call returns `:needs_ramp`. It neither loads nor saves the per-time-step device store.
+call returns `:needs_ramp`.
 """
 function settle_controls!(
     data,
@@ -79,8 +102,12 @@ function settle_controls!(
     kwargs...,
 )
     set = data.controlled_devices
-    (isnothing(set) || isempty(set)) &&
-        return SettleOutcome(:needs_ramp, "no device under control", 0)
+    isnothing(set) && return SettleOutcome(:needs_ramp, "no device under control", 0)
+    # Every early return below leaves the limit flags of a previous call cleared.
+    set.time_limit_reached[] = false
+    set.solve_limit_reached[] = false
+    set.solves_started[] = 0
+    isempty(set) && return SettleOutcome(:needs_ramp, "no device under control", 0)
     isempty(data.area_interchange.pristine_areas) ||
         return SettleOutcome(:needs_ramp, "areas enrolled", 0)
     set.inner_solves[] = 0
@@ -89,9 +116,6 @@ function settle_controls!(
     set.batched_fallbacks[] = 0
     set.context_rebuilds[] = 0
     # The two limits are armed and disarmed as `_ac_power_flow_with_area_relax!` arms them.
-    set.time_limit_reached[] = false
-    set.solve_limit_reached[] = false
-    set.solves_started[] = 0
     isnothing(control_time_limit) || (set.deadline[] = time() + Float64(control_time_limit))
     isnothing(control_solve_limit) || (set.solve_limit[] = max(Int(control_solve_limit), 0))
     status, reason = try
@@ -280,45 +304,52 @@ end
 # (`snap_to_discrete`, as the continuation's snap), and solve once. A device still at its anchor
 # is left there: the band settle steps it. Returns `false` (devices and state rolled back) when
 # the solve fails.
+# Where `_settled_snap!` puts a latched device: back exactly on its anchor (a level, or the
+# position it started from) when it moved less than its settle tolerance from there, as
+# `_update_band_state!` reads such a device; else the directional snap from where it stands.
+function _settled_snap_target(d::BranchDevice, g::Float64)
+    abs(d.current - d.anchor) < _param_tol(d) && return d.anchor
+    return snap_to_discrete(d, d.current, g)
+end
+function _settled_snap_target(d::ControlledSwitchedShunt, ::Float64)
+    abs(d.current - d.anchor) < _param_tol(d) && return d.anchor
+    blocks = copy(d.block_n)
+    b = snap_to_discrete(d, d.current)
+    d.block_n .= blocks                 # recorded when the level is applied
+    return b
+end
+
+# The snap of every latched device to its grid, one solve, rolled back when it does not converge.
 function _settled_snap!(pf, data, set::ControlledDeviceSet, ts::Int, snap, dVdp, frozen;
     kwargs...)
     n_taps = length(set.taps)
     off_pst = _gain_pst_offset(set)
-    moved = Tuple{Any, Float64}[]
+    moved = Tuple{Any, Float64, Float64}[]      # (device, from, to)
     for (i, d) in enumerate(set.taps)
         (_band_latched(d) && !frozen[i]) || continue
-        abs(d.current - d.anchor) < _param_tol(d) && continue
-        p = snap_to_discrete(d, d.current, dVdp[i])
-        p == d.current && continue
-        push!(moved, (d, d.current))
+        p = _settled_snap_target(d, dVdp[i])
+        p == d.current || push!(moved, (d, d.current, p))
     end
     for (j, d) in enumerate(set.shunts)
         (_band_latched(d) && !frozen[n_taps + j]) || continue
-        abs(d.current - d.anchor) < _param_tol(d) && continue
-        push!(moved, (d, d.current))
+        p = _settled_snap_target(d, dVdp[n_taps + j])
+        p == d.current || push!(moved, (d, d.current, p))
     end
     for (k, d) in enumerate(set.phase_shifters)
         (_band_latched(d) && !frozen[off_pst + k]) || continue
-        abs(d.current - d.anchor) < _param_tol(d) && continue
-        p = snap_to_discrete(d, d.current, dVdp[off_pst + k])
-        p == d.current && continue
-        push!(moved, (d, d.current))
+        p = _settled_snap_target(d, dVdp[off_pst + k])
+        p == d.current || push!(moved, (d, d.current, p))
     end
     isempty(moved) && return true
     _capture_state!(snap, data, ts)
     blocks = Dict{Any, Vector{Int}}()
-    for (d, _) in moved
-        if d isa ControlledSwitchedShunt
-            blocks[d] = copy(d.block_n)
-            apply_parameter!(d, data, snap_to_discrete(d, d.current), ts)
-        else
-            g = d isa ControlledTap ? dVdp[findfirst(x -> x === d, set.taps)] :
-                dVdp[off_pst + findfirst(x -> x === d, set.phase_shifters)]
-            apply_parameter!(d, data, snap_to_discrete(d, d.current, g), ts)
-        end
+    for (d, _, p) in moved
+        d isa ControlledSwitchedShunt && (blocks[d] = copy(d.block_n))
+        apply_parameter!(d, data, p, ts)
+        _sync_blocks!(d)
     end
     _ctrl_solve!(pf, data, ts; kwargs...) && return true
-    for (d, p0) in moved
+    for (d, p0, _) in moved
         apply_parameter!(d, data, p0, ts)
         d isa ControlledSwitchedShunt && (d.block_n .= blocks[d])
     end
@@ -369,20 +400,43 @@ function _settled_railed(d::BranchDevice, s::Int, g::Float64)
     return isnothing(_next_level(d, -s * Int(sign(g))))
 end
 
-function _settled_at_limit(d::ControlledSwitchedShunt, data, ts::Int)
+# Whether a continuous device off its target `tgt` is held at the limit its error pushes it into:
+# with gain `g` (dV/db, positive for a shunt or a FACTS device's susceptance; the physical sign
+# where none was measured), a voltage below target wants the upper limit and one above the lower.
+@inline _settled_wanted_dir(e::Float64, g::Float64) = -Int(sign(e)) * (iszero(g) ? 1 : Int(sign(g)))
+function _settled_at_limit(d::ControlledSwitchedShunt, data, ts::Int, e::Float64, g::Float64)
     eps = 1e-9 * (d.b_max - d.b_min)
-    return d.current <= d.b_min + eps || d.current >= d.b_max - eps
+    dir = _settled_wanted_dir(e, g)
+    dir > 0 && return d.current >= d.b_max - eps
+    dir < 0 && return d.current <= d.b_min + eps
+    return false
 end
-function _settled_at_limit(d::ControlledFACTS, data, ts::Int)
+# A FACTS device's limit is its susceptance limit at the regulated voltage as it stands, met
+# within `SETTLED_START_FACTS_LIMIT_TOL` (the continuation's `CONTROL_FACTS_LIMIT_RTOL`, 2 %, is
+# its report of saturation, not a check of the answer).
+const SETTLED_START_FACTS_LIMIT_TOL = 1e-9
+function _settled_at_limit(d::ControlledFACTS, data, ts::Int, e::Float64, g::Float64)
     b_lim = _facts_b_limit(d, measured_value(d, data, ts))
-    return abs(d.current) >= (1.0 - CONTROL_FACTS_LIMIT_RTOL) * b_lim
+    dir = _settled_wanted_dir(e, g)
+    dir == 0 && return false
+    return dir * d.current >= b_lim - SETTLED_START_FACTS_LIMIT_TOL
 end
+
+# Whether a device with a grid sits on a level, or where it was enrolled (a tap may start off its
+# grid); a continuous device has no grid.
+_settled_on_grid(d::BranchDevice) = isempty(d.levels) || d.current in d.levels ||
+                                    d.current == d.initial
+_settled_on_grid(d::ControlledSwitchedShunt) = d.continuous || d.current in d.levels ||
+                                               d.current == d.initial
 
 # The settled answer's check; `nothing` when it holds, else why not.
 function _settled_verify(set::ControlledDeviceSet, data, ts::Int, dVdp, frozen)
     n_taps, n_shunts = length(set.taps), length(set.shunts)
     off_facts = n_taps + n_shunts
     off_pst = off_facts + length(set.facts)
+    all(_settled_on_grid, set.taps) || return "a tap off its grid"
+    all(_settled_on_grid, set.shunts) || return "a switched shunt off its grid"
+    all(_settled_on_grid, set.phase_shifters) || return "a phase shifter off its grid"
     for (i, d) in enumerate(set.taps)
         y = measured_value(d, data, ts)
         if !d.band
@@ -400,12 +454,14 @@ function _settled_verify(set::ControlledDeviceSet, data, ts::Int, dVdp, frozen)
         y = measured_value(d, data, ts)
         tgt = _continuous_target(d)
         if d.continuous && d.vset_lo == d.vset_hi
-            (abs(y - d.vset) <= SETTLED_START_SETPOINT_TOL || _settled_at_limit(d, data, ts)) ||
+            e = y - d.vset
+            (abs(e) <= SETTLED_START_SETPOINT_TOL ||
+             _settled_at_limit(d, data, ts, e, dVdp[idx])) ||
                 return "a continuous shunt off its setpoint"
         elseif d.continuous
             _settled_side(y, d.vset_lo, d.vset_hi) == 0 && continue
             (!isnothing(tgt) && (abs(y - tgt) <= SETTLED_START_SETPOINT_TOL ||
-                                 _settled_at_limit(d, data, ts))) ||
+                                 _settled_at_limit(d, data, ts, y - tgt, dVdp[idx]))) ||
                 return "a continuous shunt left outside its band"
         elseif d.band
             s = _settled_side(y, d.vset_lo, d.vset_hi)
@@ -419,7 +475,9 @@ function _settled_verify(set::ControlledDeviceSet, data, ts::Int, dVdp, frozen)
     for (j, d) in enumerate(set.facts)
         frozen[off_facts + j] && continue
         y = measured_value(d, data, ts)
-        (abs(y - d.vset) <= SETTLED_START_SETPOINT_TOL || _settled_at_limit(d, data, ts)) ||
+        e = y - d.vset
+        (abs(e) <= SETTLED_START_SETPOINT_TOL ||
+         _settled_at_limit(d, data, ts, e, dVdp[off_facts + j])) ||
             return "a FACTS device off its setpoint"
     end
     for (k, d) in enumerate(set.phase_shifters)
@@ -600,22 +658,32 @@ function _settled_joint_step!(data, units::Vector{_JumpUnit}, ts::Int, ctx::_Sen
     return moves
 end
 
-# A latched device that snaps, held by the clamp at its anchor, with its voltage back inside its
-# band, is released (`_update_band_state!`'s rule).
+# A latched device that snaps, held by the clamp within its settle tolerance of its anchor, with
+# its voltage back inside its band, is released (`_update_band_state!`'s rule) and put back
+# exactly on its anchor: a round's step smaller than that tolerance does not leave it off its
+# grid. Returns whether one was so put back (its voltage then waits for the next solve).
 function _settled_release!(set::ControlledDeviceSet, data, ts::Int)
+    placed = false
     for devices in (set.taps, set.shunts, set.phase_shifters), d in devices
         (_band_latched(d) && abs(d.current - d.anchor) < _param_tol(d)) || continue
         lo, hi = band_edges(d)
-        lo <= measured_value(d, data, ts) <= hi && (d.side = 0)
+        lo <= measured_value(d, data, ts) <= hi || continue
+        d.side = 0
+        d.current == d.anchor && continue
+        apply_parameter!(d, data, d.anchor, ts)
+        _sync_blocks!(d)
+        placed = true
     end
-    return
+    return placed
 end
 
-# The jump's rounds. Returns `(ok, ctx)`: `ok = false` when a round's solve did not converge (the
-# round is rolled back); a singular reduced system or a context that cannot be refreshed ends the
-# jump where it stands, for the band settle to go on from there.
+# The jump's rounds. Returns `(ctx, unsolved)`, `unsolved` when a device was put back on its
+# anchor after the last solve. A round whose solve does not converge is rolled back and ends the
+# jump where the last converged round left it, as do a singular reduced system and a context that
+# cannot be refreshed: the snap and the band settle go on from there (the B1 walk).
 function _settled_jump!(pf, data, set::ControlledDeviceSet, ts::Int, snap, ctx, dVdp, frozen,
     want, probed; kwargs...)
+    unsolved = false
     for round in 1:SETTLED_START_JUMP_ROUNDS
         isnothing(ctx) && break
         round > 1 && (_refresh_sensitivity_context!(ctx, data, ts; kwargs...) || break)
@@ -629,14 +697,14 @@ function _settled_jump!(pf, data, set::ControlledDeviceSet, ts::Int, snap, ctx, 
                 apply_parameter!(d, data, p0, ts)
             end
             _restore_state!(data, ts, snap)
-            return false, ctx
+            break
         end
-        _settled_release!(set, data, ts)
+        unsolved = _settled_release!(set, data, ts)
         _settled_latch!(set, data, ts, frozen) &&
             (ctx = _settled_probe!(set, data, ts, pf, snap, ctx, dVdp, frozen, want, probed;
                 kwargs...))
     end
-    return true, ctx
+    return ctx, unsolved
 end
 
 function _settle_controls!(pf, data, set::ControlledDeviceSet, ts::Int; kwargs...)
@@ -675,9 +743,11 @@ function _settle_controls!(pf, data, set::ControlledDeviceSet, ts::Int; kwargs..
     _settled_latch!(set, data, ts, frozen)
     ctx = _settled_probe!(set, data, ts, pf, snap, nothing, dVdp, frozen, want, probed;
         kwargs...)
-    ok, ctx = _settled_jump!(pf, data, set, ts, snap, ctx, dVdp, frozen, want, probed;
+    ctx, unsolved = _settled_jump!(pf, data, set, ts, snap, ctx, dVdp, frozen, want, probed;
         kwargs...)
-    ok || return :needs_ramp, "a jump solve did not converge"
+    # A device the jump's last round put back on its anchor: the network is solved there first.
+    unsolved && (_ctrl_solve!(pf, data, ts; kwargs...) ||
+                 return :needs_ramp, "the solve after the jump did not converge")
     _continuous_finish!(pf, data, set, ts, snap, frozen, dVdp, n_shared, n_taps, ctx;
         kwargs...) || return :needs_ramp, "the continuous finish did not converge"
 

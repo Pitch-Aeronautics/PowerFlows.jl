@@ -254,22 +254,45 @@ function _ss_same_answer(dr, dset)
     return
 end
 
-# Every banded device that snaps is inside its band or has no level left toward it.
+# Every banded device that snaps is on its grid, and inside its band or railed at the limit its
+# error pushes it into: one level back from that limit takes the voltage further out (a check
+# by one more solve, undone after).
+function _ss_railed_right(data, d, s)
+    k = findfirst(==(d.current), d.levels)
+    isnothing(k) && return false
+    kin = k == 1 ? 2 : (k == length(d.levels) ? k - 1 : nothing)
+    (isnothing(kin) || length(d.levels) < 2) && return false
+    pf = PF.get_pf(data)
+    kw = PF._sorted_kwargs(PF.get_solver_kwargs(pf))
+    snap = PF._snapshot_state(data, 1)
+    p0 = d.current
+    y0 = PF.measured_value(d, data, 1)
+    blocks = d isa PF.ControlledSwitchedShunt ? copy(d.block_n) : nothing
+    PF.apply_parameter!(d, data, d.levels[kin], 1)
+    ok = with_logger(() -> PF._ctrl_solve!(pf, data, 1; kw...), NullLogger())
+    y1 = PF.measured_value(d, data, 1)
+    PF.apply_parameter!(d, data, p0, 1)
+    isnothing(blocks) || (d.block_n .= blocks)
+    PF._restore_state!(data, 1, snap)
+    return ok && s * (y1 - y0) >= 0
+end
+
 function _ss_in_bands(data)
     set = PF.get_controlled_devices(data)
     tol = PF.CONTROL_TAP_BAND_TOL
     for d in set.taps
         d.band || continue
-        y = PF.measured_value(d, data, 1)
-        @test d.v_lo - tol <= y <= d.v_hi + tol || d.current in (d.p_min, d.p_max)
         @test d.current in d.levels || d.current == d.initial
+        y = PF.measured_value(d, data, 1)
+        s = y < d.v_lo - tol ? -1 : (y > d.v_hi + tol ? 1 : 0)
+        @test s == 0 || _ss_railed_right(data, d, s)
     end
     for d in set.shunts
         (d.band && !d.continuous) || continue
-        y = PF.measured_value(d, data, 1)
-        @test d.vset_lo - tol <= y <= d.vset_hi + tol ||
-              d.current in (d.levels[1], d.levels[end])
         @test d.current in d.levels
+        y = PF.measured_value(d, data, 1)
+        s = y < d.vset_lo - tol ? -1 : (y > d.vset_hi + tol ? 1 : 0)
+        @test s == 0 || _ss_railed_right(data, d, s)
     end
     return
 end
@@ -316,6 +339,7 @@ end
     @test d.current == d.p_min
     @test PF.measured_value(d, ds, 1) < d.v_lo
     _ss_same_answer(dr, ds)
+    _ss_in_bands(ds)
 end
 
 @testset "settled start: a banded discrete shunt" begin
@@ -383,8 +407,8 @@ end
     )
         dr, ds, out, ok, n_ramp = _ss_pair(build, whatif!)
         @test ok
-        @test out.status in (:settled, :needs_ramp)
-        out.status === :settled && _ss_in_bands(ds)
+        @test out.status === :settled
+        _ss_in_bands(ds)
         @test out.inner_solves < n_ramp
     end
 end
@@ -424,7 +448,7 @@ end
     dr, ds, out, ok, n_ramp = _ss_pair(() -> _ss_feeders(12; tie_x = 0.2 / 7),
         d -> _ss_scale!(d, 11:2:22, 2.0))
     @test ok
-    @test out.status in (:settled, :needs_ramp)
+    @test out.status === :settled
     if out.status === :settled
         _ss_in_bands(ds)
         pr = _ss_positions(PF.get_controlled_devices(dr)).taps
@@ -439,7 +463,8 @@ end
 @testset "settled start: coupled discrete shunts (the joint jump)" begin
     for whatif! in (d -> _ss_scale!(d, 11:16, 1.4; q_only = true),
         d -> _ss_scale!(d, [13], 1.8; q_only = true))
-        _ss_equal_or_ramp(() -> _ss_shunts(6), whatif!)
+        out, _ = _ss_equal_or_ramp(() -> _ss_shunts(6), whatif!)
+        @test out.status === :settled
     end
 end
 
@@ -523,6 +548,12 @@ end
         d.bus_magnitude[:, 1]
     end
     @test runs[1] == runs[2]
+    # An early return clears the flags a limit left.
+    _, d, o, _, _ = _ss_pair(build, whatif!; settle_kw = (; control_solve_limit = 3))
+    @test PF.get_control_solve_limit_reached(d)
+    push!(d.area_interchange.pristine_areas, PF.ControlledArea("A", 1, 0.0, 1))
+    @test PF.settle_controls!(d).reason == "areas enrolled"
+    @test !PF.get_control_solve_limit_reached(d) && PF.get_control_solves_started(d) == 0
     # None at all.
     _, d, o, _, _ = _ss_pair(build, whatif!; settle_kw = (; control_solve_limit = 0))
     @test o.status === :needs_ramp && o.inner_solves == 0
@@ -537,4 +568,99 @@ end
     @test ok
     @info "settled start, 12 feeders: settled $(out.inner_solves), ramp $n_ramp"
     @test out.inner_solves <= n_ramp / 3
+end
+
+# ── Off the grid by less than the settle tolerance ───────────────────────────────────────────
+
+# The band's lower edge a hair (`δ`) above the voltage the what-if leaves with every device held:
+# the jump's step is then smaller than the device's settle tolerance. The answer is on a level and
+# inside the band, or the what-if goes to the continuation.
+function _ss_held_v(build, bus, whatif!)
+    data = PowerFlowData(ACPolarPowerFlow(; control_discrete_devices = true), build())
+    @test with_logger(() -> solve_power_flow!(data), NullLogger())
+    whatif!(data)
+    pf = PF.get_pf(data)
+    kw = PF._sorted_kwargs(PF.get_solver_kwargs(pf))
+    @test with_logger(() -> PF._ctrl_solve!(pf, data, 1; kw...), NullLogger())
+    return data.bus_magnitude[PF.get_bus_lookup(data)[bus], 1]
+end
+
+@testset "settled start: a band edge a hair from the held voltage" begin
+    for (build, bus, width, whatif!, devs) in (
+        ((lo, hi) -> _ss_tap_system(lo, hi), 2, 0.04, d -> _ss_scale!(d, [2], 1.05),
+            set -> set.taps),
+        ((lo, hi) -> _ss_shunt_system(lo, hi), 3, 0.03,
+            d -> _ss_scale!(d, [3], 1.05; q_only = true), set -> set.shunts),
+    )
+        v = _ss_held_v(() -> build(0.5, 1.5), bus, whatif!)
+        for δ in (2e-6, 5e-6, 2e-5)
+            lo = v + δ
+            _, ds, out, ok, _ = _ss_pair(() -> build(lo, lo + width), whatif!)
+            @test ok
+            @test out.status in (:settled, :needs_ramp)
+            d = only(devs(PF.get_controlled_devices(ds)))
+            if out.status === :settled
+                @test d.current in d.levels
+                @test PF.band_edges(d)[1] - PF.CONTROL_TAP_BAND_TOL <=
+                      PF.measured_value(d, ds, 1) <= PF.band_edges(d)[2] + PF.CONTROL_TAP_BAND_TOL
+                _ss_in_bands(ds)
+            end
+        end
+    end
+end
+
+# ── The check itself ───────────────────────────────────────────────────────────────────────────
+
+_ss_verify(data, dVdp) = PF._settled_verify(PF.get_controlled_devices(data), data, 1, dVdp,
+    fill(false, length(dVdp)))
+
+@testset "settled start: the check rejects what it cannot vouch for" begin
+    # A tap on a level inside its band passes; moved off its grid, or its band moved away from
+    # its voltage with levels left toward it, it does not.
+    data = PowerFlowData(ACPolarPowerFlow(; control_discrete_devices = true),
+        _ss_tap_system(0.95, 1.0))
+    @test with_logger(() -> solve_power_flow!(data), NullLogger())
+    d = only(PF.get_controlled_devices(data).taps)
+    @test isnothing(_ss_verify(data, [1.0]))
+    p0 = d.current
+    d.current = p0 + 1e-7
+    @test _ss_verify(data, [1.0]) == "a tap off its grid"
+    d.current = p0
+    y = PF.measured_value(d, data, 1)
+    d.v_lo, d.v_hi = y + 0.01, y + 0.03
+    @test _ss_verify(data, [1.0]) == "a tap left outside its band"
+    @test _ss_verify(data, [-1.0]) == "a tap left outside its band"
+
+    # A FACTS device off its setpoint, and at its limit: accepted only at the limit its error
+    # pushes it into, and only at that limit (not within the continuation's 2 % of it).
+    v = let data = PowerFlowData(ACPolarPowerFlow(), _ss_mixed(0.5, 1.5))
+        solve_power_flow!(data)
+        data.bus_magnitude[PF.get_bus_lookup(data)[2], 1]
+    end
+    data = PowerFlowData(ACPolarPowerFlow(; control_discrete_devices = true),
+        _ss_mixed(v - 0.01, v + 0.02))
+    @test with_logger(() -> solve_power_flow!(data), NullLogger())
+    set = PF.get_controlled_devices(data)
+    f = only(set.facts)
+    g = zeros(length(set.taps) + length(set.shunts) + length(set.facts) +
+              length(set.phase_shifters))
+    g[length(set.taps) + length(set.shunts) + 1] = 1.0
+    @test isnothing(_ss_verify(data, g))
+    y = PF.measured_value(f, data, 1)
+    b_lim = PF._facts_b_limit(f, y)
+    f.vset = y + 0.01                     # voltage below its setpoint: wants the upper limit
+    @test _ss_verify(data, g) == "a FACTS device off its setpoint"
+    for gain in (g, zero(g))              # the measured gain, or the physical sign
+        f.current = b_lim
+        @test isnothing(_ss_verify(data, gain))
+        f.current = -b_lim
+        @test _ss_verify(data, gain) == "a FACTS device off its setpoint"
+        f.current = 0.99 * b_lim
+        @test _ss_verify(data, gain) == "a FACTS device off its setpoint"
+    end
+    f.vset = y - 0.01                     # above its setpoint: wants the lower limit
+    f.current = -b_lim
+    @test isnothing(_ss_verify(data, g))
+    f.current = b_lim
+    @test _ss_verify(data, g) == "a FACTS device off its setpoint"
 end

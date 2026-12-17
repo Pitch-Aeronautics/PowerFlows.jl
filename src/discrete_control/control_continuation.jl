@@ -1577,6 +1577,7 @@ end
 # Each round applies its steps together (taps, then shunts, indexed [taps; shunts]) and solves
 # once. A failed solve rolls the round back and ends the walk at the last converged state, with
 # a warning.
+# `_settled_band_settle!` (settled_start.jl) copies this walk; a change here belongs there too.
 function _band_settle!(
     pf, data, set::ControlledDeviceSet, ts::Int, snap::ControlStateSnapshot,
     dVdp::Union{Nothing, Vector{Float64}} = nothing,
